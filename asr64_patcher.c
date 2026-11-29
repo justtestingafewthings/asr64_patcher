@@ -319,6 +319,13 @@ static int armv6(unsigned char *b, const struct image *im) {
          already ? " (already patched)" : "");
   return 0;
 }
+static int64_t thumb_b(const unsigned char *code, size_t p, size_t length) {
+  unsigned op = le16(code + p);
+  if ((op & 0xf800) != 0xe000)
+    return -1;
+  int64_t target = (int64_t)p + 4 + ((int16_t)(op << 5) >> 4);
+  return target >= 0 && (uint64_t)target < length ? target : -1;
+}
 static int armv6_later(unsigned char *b, const struct image *im,
                        uint64_t failed) {
   const unsigned char *code = b + im->text.offset;
@@ -335,72 +342,50 @@ static int armv6_later(unsigned char *b, const struct image *im,
     fail = p;
     ++references;
   }
+  int quiet = le16(code + fail + 2) == 0x46c0 && le16(code + fail + 4) == 0x46c0;
   if (references != 1 || fail < 0x102 || fail + 24 > im->text.length ||
-      !((le16(code + fail + 2) & 0xf800) == 0xf000 &&
-        (le16(code + fail + 4) & 0xc000) == 0xc000))
+      !(quiet || ((le16(code + fail + 2) & 0xf800) == 0xf000 &&
+                  (le16(code + fail + 4) & 0xc000) == 0xc000)))
     return error("unrecognized ARMv6 signature diagnostic");
 
-  size_t site = 0, target = 0;
-  uint16_t replacement = 0, original = 0;
+  /* Every layout reaches the diagnostic both from a missing signature and from
+   * an exhausted certificate search, so the patch makes the diagnostic block
+   * leave exactly the state of the adjacent "passed" block. */
+  size_t site = fail + 6;
+  uint16_t replacement, original = le16(code + site);
+  int64_t pass = thumb_b(code, fail - 2, im->text.length);
   if (le16(code + fail + 6) == 0x2501 &&
-      le16(code + fail + 8) == 0x2450 &&
+      (le16(code + fail + 8) == 0x2450 || le16(code + fail + 8) == 0x2400) &&
+      le16(code + fail + 10) == 0xe009 &&
       le16(code + fail + 18) == 0x2501 &&
       le16(code + fail + 20) == 0x2400) {
-    /* Early 2.0: route the exhausted signature search to its zero-status exit. */
-    target = fail + 18;
-    for (size_t p = fail - 0x100; p < fail; p += 2) {
-      unsigned op = le16(code + p);
-      if ((op & 0xf800) != 0xe000 ||
-          (le16(code + p - 2) & 0xff00) != 0xd100)
-        continue;
-      size_t destination =
-          (size_t)((int64_t)p + 4 + ((int16_t)(op << 5) >> 4));
-      if (destination != fail && destination != target)
-        continue;
-      if (site)
-        return error("ambiguous ARMv6 signature failure branch");
-      site = p;
-    }
-    if (!site)
-      return error("missing ARMv6 signature failure branch");
-  } else if (le16(code + fail + 6) == 0x2650 &&
-             le16(code + fail - 24) == 0x2c00) {
-    /* 2.0/2.2.1: let the verified zero-status path handle a failed signature. */
-    site = fail - 22;
+    /* Early 2.0: r5=1, r4=0 is the passed state. */
+    site = fail + 8;
     original = le16(code + site);
-    if (le16(code + site - 2) != 0x2c00 ||
-        (original != 0x46c0 &&
-         ((original & 0xff00) != 0xd000 ||
-          (size_t)((int64_t)site + 4 + ((int8_t)original << 1)) != fail)))
-      return error("unrecognized ARMv6 signature decision");
-    replacement = 0x46c0;
-  } else if (le16(code + fail + 6) == 0x2350 &&
-             le16(code + fail + 8) == 0x469b &&
-             le16(code + fail + 12) == 0x980f) {
-    /* 3.x: the known ramdisk patch skips this 12-byte failure block. */
-    site = fail - 10;
-    target = fail + 12;
-    if (le16(code + site - 6) != 0x4658)
-      return error("unrecognized ARMv6 signature cleanup");
+    replacement = 0x2400;
+  } else if ((original == 0x2650 || original == 0x2600) &&
+             le16(code + fail - 4) == 0x2600 && pass >= 0 &&
+             thumb_b(code, fail + 8, im->text.length) == pass) {
+    /* 2.0/2.2.1: both blocks join with only r6 differing. */
+    replacement = 0x2600;
+  } else if (le16(code + fail + 8) == 0x469b &&
+             le16(code + fail + 12) == 0x980f && pass >= 0) {
+    /* 3.x: the failed path stores EAUTH in fp; jump to the passed exit. */
+    int64_t delta = pass - (int64_t)site - 4;
+    if (delta < -2048 || delta > 2046)
+      return error("ARMv6 signature branch is out of range");
+    replacement = 0xe000u | ((uint16_t)(delta / 2) & 0x7ff);
+    if (original != 0x2350 && original != replacement)
+      return error("unrecognized ARMv6 signature status");
   } else {
     return error("unrecognized ARMv6 signature failure layout");
   }
-  if (target) {
-    int64_t delta = (int64_t)target - (int64_t)site - 4;
-    if (delta % 2 || delta < -2048 || delta > 2046)
-      return error("ARMv6 signature branch is out of range");
-    replacement = 0xe000u | ((uint16_t)(delta / 2) & 0x7ff);
-    original = le16(code + site);
-    if ((original & 0xf800) != 0xe000 && original != replacement)
-      return error("unrecognized ARMv6 signature branch");
-    if (original != replacement) {
-      int64_t old = (int64_t)site + 4 + ((int16_t)(original << 5) >> 4);
-      if (old != (int64_t)fail)
-        return error("ARMv6 signature branch has an unexpected target");
-    }
-  }
+  /* The diagnostic's ldr stays so a patched binary is still recognized. */
   printf("ARMv6 ASR signature branch at file offset 0x%zx%s\n",
-         im->text.offset + site, original == replacement ? " (already patched)" : "");
+         im->text.offset + fail + 2,
+         quiet && original == replacement ? " (already patched)" : "");
+  put16(b + im->text.offset + fail + 2, 0x46c0);
+  put16(b + im->text.offset + fail + 4, 0x46c0);
   put16(b + im->text.offset + site, replacement);
   return 0;
 }
