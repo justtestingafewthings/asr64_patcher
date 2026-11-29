@@ -39,6 +39,10 @@ static void put32(unsigned char *p, uint32_t v) {
   for (unsigned i = 0; i < 4; ++i)
     p[i] = (unsigned char)(v >> (8 * i));
 }
+static void put16(unsigned char *p, uint16_t v) {
+  p[0] = (unsigned char)v;
+  p[1] = (unsigned char)(v >> 8);
+}
 static int range(size_t off, uint64_t count, size_t length) {
   return off <= length && count <= length - off;
 }
@@ -60,9 +64,10 @@ static int parse(const unsigned char *b, size_t n, struct image *im) {
   im->subtype = le32(b + 8);
   if ((wide && (im->cpu != 0x100000c || (im->subtype & 0xffffff) > 2)) ||
       (!wide && (im->cpu != 12 ||
-                 (im->subtype != 9 && im->subtype != 11 && im->subtype != 12))))
+                 (im->subtype != 6 && im->subtype != 9 &&
+                  im->subtype != 11 && im->subtype != 12))))
     return error(
-        "unsupported architecture, expected ARM64, ARMv7, ARMv7s or ARMv7k");
+        "unsupported architecture, expected ARMv6, ARMv7, ARMv7s, ARMv7k or ARM64");
   uint32_t commands = le32(b + 16), bytes = le32(b + 20);
   if (!range(head, bytes, n) || commands > bytes / 8)
     return error("invalid load-command bounds");
@@ -265,6 +270,139 @@ static int literal(const unsigned char *b, const struct section *s,
       ++found;
     }
   return found == 1 ? 0 : error("missing or ambiguous signature diagnostic");
+}
+/* The 1.0 and 1.1.4 ARMv6 ASR binaries share this entire check. Pwnage 1.1.4
+ * replaces only the middle 12 bytes with zeroes; require both sides of that
+ * exact check to avoid changing unrelated ARMv6 code. */
+static int armv6_later(unsigned char *b, const struct image *im,
+                       uint64_t failed);
+static int armv6(unsigned char *b, const struct image *im) {
+  static const unsigned char before[] = {0x00, 0x2b, 0x09, 0xd0, 0x05, 0xe0};
+  static const unsigned char original[] = {0x23, 0x48, 0x09, 0xf0, 0x4c, 0xed,
+                                           0x01, 0x25, 0x50, 0x24, 0x09, 0xe0};
+  static const unsigned char after[] = {0x21, 0x48, 0x09, 0xf0, 0x46, 0xed};
+  static const unsigned char zeros[sizeof(original)] = {0};
+  uint64_t failed, passed;
+  if (literal(b, &im->strings, "Image failed signature verification", &failed) ||
+      literal(b, &im->strings, "Image passed signature verification", &passed))
+    return -1;
+  (void)failed;
+  (void)passed;
+  if (im->text.offset % 2 || im->text.length % 2)
+    return error("unaligned ARMv6 text");
+  const size_t context = sizeof(before) + sizeof(original) + sizeof(after);
+  size_t found = 0, site = 0;
+  int already = 0;
+  for (size_t i = 0; i + context <= im->text.length; i += 2) {
+    size_t p = im->text.offset + i;
+    if (memcmp(b + p, before, sizeof(before)) ||
+        memcmp(b + p + sizeof(before) + sizeof(original), after,
+               sizeof(after)))
+      continue;
+    const unsigned char *middle = b + p + sizeof(before);
+    if (!memcmp(middle, original, sizeof(original)))
+      already = 0;
+    else if (!memcmp(middle, zeros, sizeof(zeros)))
+      already = 1;
+    else
+      continue;
+    site = p + sizeof(before);
+    ++found;
+  }
+  if (found == 0)
+    return armv6_later(b, im, failed);
+  if (found != 1)
+    return error("ambiguous ARMv6 signature check");
+  if (!already)
+    memset(b + site, 0, sizeof(original));
+  printf("ARMv6 ASR signature check at file offset 0x%zx%s\n", site,
+         already ? " (already patched)" : "");
+  return 0;
+}
+static int armv6_later(unsigned char *b, const struct image *im,
+                       uint64_t failed) {
+  const unsigned char *code = b + im->text.offset;
+  size_t fail = 0, references = 0;
+  for (size_t p = 0; p + 2 <= im->text.length; p += 2) {
+    unsigned op = le16(code + p);
+    if ((op & 0xff00) != 0x4800)
+      continue;
+    uint64_t pool = ((im->text.address + p + 4) & ~UINT64_C(3)) +
+                    (op & 255) * 4;
+    if (pool < im->text.address || pool - im->text.address > im->text.length - 4 ||
+        le32(code + (size_t)(pool - im->text.address)) != failed)
+      continue;
+    fail = p;
+    ++references;
+  }
+  if (references != 1 || fail < 0x102 || fail + 24 > im->text.length ||
+      !((le16(code + fail + 2) & 0xf800) == 0xf000 &&
+        (le16(code + fail + 4) & 0xc000) == 0xc000))
+    return error("unrecognized ARMv6 signature diagnostic");
+
+  size_t site = 0, target = 0;
+  uint16_t replacement = 0, original = 0;
+  if (le16(code + fail + 6) == 0x2501 &&
+      le16(code + fail + 8) == 0x2450 &&
+      le16(code + fail + 18) == 0x2501 &&
+      le16(code + fail + 20) == 0x2400) {
+    /* Early 2.0: route the exhausted signature search to its zero-status exit. */
+    target = fail + 18;
+    for (size_t p = fail - 0x100; p < fail; p += 2) {
+      unsigned op = le16(code + p);
+      if ((op & 0xf800) != 0xe000 ||
+          (le16(code + p - 2) & 0xff00) != 0xd100)
+        continue;
+      size_t destination =
+          (size_t)((int64_t)p + 4 + ((int16_t)(op << 5) >> 4));
+      if (destination != fail && destination != target)
+        continue;
+      if (site)
+        return error("ambiguous ARMv6 signature failure branch");
+      site = p;
+    }
+    if (!site)
+      return error("missing ARMv6 signature failure branch");
+  } else if (le16(code + fail + 6) == 0x2650 &&
+             le16(code + fail - 24) == 0x2c00) {
+    /* 2.0/2.2.1: let the verified zero-status path handle a failed signature. */
+    site = fail - 22;
+    original = le16(code + site);
+    if (le16(code + site - 2) != 0x2c00 ||
+        (original != 0x46c0 &&
+         ((original & 0xff00) != 0xd000 ||
+          (size_t)((int64_t)site + 4 + ((int8_t)original << 1)) != fail)))
+      return error("unrecognized ARMv6 signature decision");
+    replacement = 0x46c0;
+  } else if (le16(code + fail + 6) == 0x2350 &&
+             le16(code + fail + 8) == 0x469b &&
+             le16(code + fail + 12) == 0x980f) {
+    /* 3.x: the known ramdisk patch skips this 12-byte failure block. */
+    site = fail - 10;
+    target = fail + 12;
+    if (le16(code + site - 6) != 0x4658)
+      return error("unrecognized ARMv6 signature cleanup");
+  } else {
+    return error("unrecognized ARMv6 signature failure layout");
+  }
+  if (target) {
+    int64_t delta = (int64_t)target - (int64_t)site - 4;
+    if (delta % 2 || delta < -2048 || delta > 2046)
+      return error("ARMv6 signature branch is out of range");
+    replacement = 0xe000u | ((uint16_t)(delta / 2) & 0x7ff);
+    original = le16(code + site);
+    if ((original & 0xf800) != 0xe000 && original != replacement)
+      return error("unrecognized ARMv6 signature branch");
+    if (original != replacement) {
+      int64_t old = (int64_t)site + 4 + ((int16_t)(original << 5) >> 4);
+      if (old != (int64_t)fail)
+        return error("ARMv6 signature branch has an unexpected target");
+    }
+  }
+  printf("ARMv6 ASR signature branch at file offset 0x%zx%s\n",
+         im->text.offset + site, original == replacement ? " (already patched)" : "");
+  put16(b + im->text.offset + site, replacement);
+  return 0;
 }
 static size_t thumb_size(const unsigned char *code, size_t p) {
   return (le16(code + p) >> 11) >= 29 ? 4 : 2;
@@ -1264,11 +1402,12 @@ int main(int argc, char **argv) {
   }
   struct image im = {0};
   int result = parse(b, n, &im);
-  if (!result)
+  if (!result && !(im.cpu == 12 && im.subtype == 6))
     result = function_starts(b, &im);
   if (!result)
     result = im.cpu != 12       ? arm64(b, &im)
              : im.subtype == 12 ? watch(b, &im)
+             : im.subtype == 6  ? armv6(b, &im)
                                 : armv7(b, &im);
   if (!result && !dry)
     result = write_atomic(argv[2], b, n, st.st_mode);
