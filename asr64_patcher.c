@@ -275,7 +275,10 @@ static int literal(const unsigned char *b, const struct section *s,
  * replaces only the middle 12 bytes with zeroes; require both sides of that
  * exact check to avoid changing unrelated ARMv6 code. */
 static int armv6_later(unsigned char *b, const struct image *im,
-                       uint64_t failed);
+                       uint64_t failed, uint64_t passed);
+static int thumb_pass_jump(unsigned char *b, const struct image *im,
+                           uint64_t failed, uint64_t passed, const char *arch);
+static int thumb_call(const unsigned char *code, size_t p, size_t end);
 static int armv6(unsigned char *b, const struct image *im) {
   static const unsigned char before[] = {0x00, 0x2b, 0x09, 0xd0, 0x05, 0xe0};
   static const unsigned char original[] = {0x23, 0x48, 0x09, 0xf0, 0x4c, 0xed,
@@ -310,7 +313,7 @@ static int armv6(unsigned char *b, const struct image *im) {
     ++found;
   }
   if (found == 0)
-    return armv6_later(b, im, failed);
+    return armv6_later(b, im, failed, passed);
   if (found != 1)
     return error("ambiguous ARMv6 signature check");
   if (!already)
@@ -326,27 +329,73 @@ static int64_t thumb_b(const unsigned char *code, size_t p, size_t length) {
   int64_t target = (int64_t)p + 4 + ((int16_t)(op << 5) >> 4);
   return target >= 0 && (uint64_t)target < length ? target : -1;
 }
-static int armv6_later(unsigned char *b, const struct image *im,
-                       uint64_t failed) {
-  const unsigned char *code = b + im->text.offset;
-  size_t fail = 0, references = 0;
+/* Unique Thumb "ldr r0, =string" load, absolute or PIC (ldr r0, =off; add r0, pc). */
+static int thumb_string_load(const unsigned char *code, const struct image *im,
+                             uint64_t string, size_t *at) {
+  size_t references = 0;
   for (size_t p = 0; p + 2 <= im->text.length; p += 2) {
     unsigned op = le16(code + p);
     if ((op & 0xff00) != 0x4800)
       continue;
     uint64_t pool = ((im->text.address + p + 4) & ~UINT64_C(3)) +
                     (op & 255) * 4;
-    if (pool < im->text.address || pool - im->text.address > im->text.length - 4 ||
-        le32(code + (size_t)(pool - im->text.address)) != failed)
+    if (pool < im->text.address || pool - im->text.address > im->text.length - 4)
       continue;
-    fail = p;
+    uint32_t value = le32(code + (size_t)(pool - im->text.address));
+    int hit = value == string;
+    for (size_t k = p + 2; !hit && k < p + 8 && k + 2 <= im->text.length; k += 2)
+      if (le16(code + k) == 0x4478)
+        hit = (uint32_t)(value + im->text.address + k + 4) == (uint32_t)string;
+    if (!hit)
+      continue;
+    *at = p;
     ++references;
   }
+  return (int)references;
+}
+/* 3.0 ARMv7 and 4.x ARMv6: the "passed" block ends in "b exit" right before
+ * the failed block, which logs and stores EAUTH (0x50). Jump to that exit
+ * before the failed block logs. Returns 1 when this layout does not match. */
+static int thumb_pass_jump(unsigned char *b, const struct image *im,
+                           uint64_t failed, uint64_t passed, const char *arch) {
+  const unsigned char *code = b + im->text.offset;
+  size_t fail = 0, pass_load = 0;
+  if (thumb_string_load(code, im, failed, &fail) != 1 ||
+      thumb_string_load(code, im, passed, &pass_load) != 1 ||
+      fail + 14 > im->text.length)
+    return 1;
+  int pic = le16(code + fail + 4) == 0x4478 && thumb_call(code, fail + 6, im->text.length);
+  /* The passed block must be exactly load, [add pc], call, b exit. */
+  if (pic ? !(pass_load + 10 == fail && le16(code + pass_load + 2) == 0x4478 &&
+              thumb_call(code, pass_load + 4, im->text.length))
+          : !(pass_load + 8 == fail && thumb_call(code, pass_load + 2, im->text.length) &&
+              (le16(code + fail + 4) & 0xc000) == 0xc000))
+    return 1;
+  int64_t pass = thumb_b(code, fail - 2, im->text.length);
+  int64_t delta = pass - (int64_t)fail - 2 - 4;
+  uint16_t jump = 0xe000u | ((uint16_t)(delta / 2) & 0x7ff);
+  unsigned first = le16(code + fail + 2);
+  unsigned status = le16(code + (pic ? fail + 2 : fail + 6));
+  if (pass < 0 || pass <= (int64_t)fail || delta > 2046 ||
+      !(pic ? (status & 0xf8ff) == 0x2050 || first == jump
+            : (status & 0xf8ff) == 0x2050 && ((first & 0xf800) == 0xf000 || first == jump)))
+    return 1;
+  printf("%s ASR signature branch at file offset 0x%zx%s\n", arch,
+         im->text.offset + fail + 2, first == jump ? " (already patched)" : "");
+  put16(b + im->text.offset + fail + 2, jump);
+  return 0;
+}
+static int armv6_later(unsigned char *b, const struct image *im,
+                       uint64_t failed, uint64_t passed) {
+  const unsigned char *code = b + im->text.offset;
+  size_t fail = 0;
+  int references = thumb_string_load(code, im, failed, &fail);
   int quiet = le16(code + fail + 2) == 0x46c0 && le16(code + fail + 4) == 0x46c0;
   if (references != 1 || fail < 0x102 || fail + 24 > im->text.length ||
       !(quiet || ((le16(code + fail + 2) & 0xf800) == 0xf000 &&
                   (le16(code + fail + 4) & 0xc000) == 0xc000)))
-    return error("unrecognized ARMv6 signature diagnostic");
+    return thumb_pass_jump(b, im, failed, passed, "ARMv6")
+               ? error("unrecognized ARMv6 signature diagnostic") : 0;
 
   /* Every layout reaches the diagnostic both from a missing signature and from
    * an exhausted certificate search, so the patch makes the diagnostic block
@@ -378,7 +427,8 @@ static int armv6_later(unsigned char *b, const struct image *im,
     if (original != 0x2350 && original != replacement)
       return error("unrecognized ARMv6 signature status");
   } else {
-    return error("unrecognized ARMv6 signature failure layout");
+    return thumb_pass_jump(b, im, failed, passed, "ARMv6")
+               ? error("unrecognized ARMv6 signature failure layout") : 0;
   }
   /* The diagnostic's ldr stays so a patched binary is still recognized. */
   printf("ARMv6 ASR signature branch at file offset 0x%zx%s\n",
@@ -755,6 +805,101 @@ static int64_t thumb_call_target(const unsigned char *code, uint64_t vm,
                      25);
   return (int64_t)(pc - vm) + delta;
 }
+/* Unique PIC r0 string address: "ldr r0, =off; ... add r0, pc" or
+ * "movw r0; movt r0; add r0, pc". Reports the first instruction and the add. */
+static int thumb_string_add(const unsigned char *code, const struct image *im,
+                            uint64_t string, size_t *start, size_t *add) {
+  int found = 0;
+  for (size_t p = 0; p + 10 <= im->text.length; p += 2) {
+    unsigned op = le16(code + p);
+    uint32_t value;
+    size_t k;
+    if ((op & 0xff00) == 0x4800) {
+      uint64_t pool = ((im->text.address + p + 4) & ~UINT64_C(3)) + (op & 255) * 4;
+      if (pool < im->text.address || pool - im->text.address > im->text.length - 4)
+        continue;
+      value = le32(code + (size_t)(pool - im->text.address));
+      for (k = p + 2; k < p + 8 && le16(code + k) != 0x4478; k += 2)
+        ;
+      if (k == p + 8)
+        continue;
+    } else if ((op & 0xfbf0) == 0xf240 && (le16(code + p + 2) & 0x8f00) == 0 &&
+               (le16(code + p + 4) & 0xfbf0) == 0xf2c0 &&
+               (le16(code + p + 6) & 0x8f00) == 0 && le16(code + p + 8) == 0x4478) {
+      value = thumb_imm16(code + p) | thumb_imm16(code + p + 4) << 16;
+      k = p + 8;
+    } else {
+      continue;
+    }
+    if ((uint32_t)(value + im->text.address + k + 4) != (uint32_t)string)
+      continue;
+    *start = p;
+    *add = k;
+    ++found;
+  }
+  return found;
+}
+/* Bytes of identical code ending at a and b; calls match by target. */
+static size_t thumb_common_prefix(const unsigned char *code, uint64_t vm,
+                                  size_t length, size_t a, size_t b,
+                                  int *calls) {
+  size_t n = 0;
+  *calls = 0;
+  while (n < 32 && a >= n + 4 && b >= n + 4) {
+    size_t x = a - n, y = b - n;
+    if (thumb_call(code, x - 4, length) && thumb_call(code, y - 4, length)) {
+      if (thumb_call_target(code, vm, x - 4) != thumb_call_target(code, vm, y - 4))
+        break;
+      n += 4;
+      ++*calls;
+    } else if (le16(code + x - 2) == le16(code + y - 2)) {
+      n += 2;
+    } else {
+      break;
+    }
+  }
+  return n;
+}
+/* 5.0 and 7.0 betas: the failed and passed blocks begin after the same
+ * cleanup; send the failed log call to the passed block's matching point. */
+static int thumb_shared_exit(unsigned char *b, const struct image *im,
+                             uint64_t failed, uint64_t passed) {
+  const unsigned char *code = b + im->text.offset;
+  size_t fstart, fadd, pstart, padd, best = 0, target = 0, ties = 0;
+  if (thumb_string_add(code, im, failed, &fstart, &fadd) != 1 ||
+      thumb_string_add(code, im, passed, &pstart, &padd) != 1 ||
+      fadd + 6 > im->text.length)
+    return 1;
+  for (size_t t = pstart > 0x30 ? pstart - 0x30 : 2; t <= pstart; t += 2) {
+    int calls;
+    size_t n = thumb_common_prefix(code, im->text.address, im->text.length,
+                                   fstart, t, &calls);
+    if (t == fstart || !calls || n < 6)
+      continue;
+    if (n > best) {
+      best = n;
+      target = t;
+      ties = 1;
+    } else if (n == best) {
+      ++ties;
+    }
+  }
+  size_t site = fadd + 2;
+  uint32_t jump, original = le32(code + site);
+  if (!best || ties != 1 || !thumb_jump(site, target, &jump) ||
+      (original != jump && !thumb_call(code, site, im->text.length)))
+    return 1;
+  printf("ARMv7 ASR signature branch at file offset 0x%zx%s\n  -> VM 0x%" PRIx64 "\n",
+         im->text.offset + site, original == jump ? " (already patched)" : "",
+         im->text.address + target);
+  put32(b + im->text.offset + site, jump);
+  return 0;
+}
+static int thumb_fallback(unsigned char *b, const struct image *im,
+                          uint64_t failed, uint64_t passed) {
+  return thumb_pass_jump(b, im, failed, passed, "ARMv7") &&
+         thumb_shared_exit(b, im, failed, passed);
+}
 static int thumb_diagnostic(const unsigned char *code, uint64_t vm,
                             const struct function *f,
                             const unsigned char *boundary, size_t p,
@@ -1066,7 +1211,8 @@ static int armv7(unsigned char *b, const struct image *im) {
     free(boundary);
   }
   if (nf != 1 || np != 1 || ff != sf || failure.logger != success.logger)
-    return error("unrecognized or ambiguous Thumb signature diagnostics");
+    return thumb_fallback(b, im, failed, passed)
+               ? error("unrecognized or ambiguous Thumb signature diagnostics") : 0;
   unsigned char *boundary = calloc(sf->end - sf->begin, 1);
   if (!boundary)
     return error("out of memory");
@@ -1089,7 +1235,8 @@ static int armv7(unsigned char *b, const struct image *im) {
   }
   free(boundary);
   if (!recognized)
-    return error("unrecognized Thumb success/cleanup path");
+    return thumb_fallback(b, im, failed, passed)
+               ? error("unrecognized Thumb success/cleanup path") : 0;
   uint32_t original = le32(code + failure.site);
   if (original != failure.original && original != replacement)
     return error("unrecognized existing Thumb patch");
