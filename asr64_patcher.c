@@ -1168,6 +1168,51 @@ static size_t legacy_body_end(const unsigned char *code,
       return p + 10;
   return 0;
 }
+/* Unencrypted images (iOS 10 rootfs) with no expected hash are refused before
+ * streaming; skip that check so the signature path decides instead. */
+static int thumb_no_hash(unsigned char *b, const struct image *im) {
+  const unsigned char *code = b + im->text.offset;
+  const char *str = "No image hash to compare.  Either the image must be "
+                    "encrypted or asr must be passed an expected hash";
+  size_t len = strlen(str), start, add, site = 0, width = 0, found = 0;
+  uint64_t string = 0;
+  for (size_t i = 0; i + len < im->strings.length; ++i)
+    if ((i == 0 || b[im->strings.offset + i - 1] == 0) &&
+        !memcmp(b + im->strings.offset + i, str, len)) {
+      string = im->strings.address + i;
+      break;
+    }
+  if (!string)
+    return 0;
+  if (thumb_string_add(code, im, string, &start, &add) != 1)
+    return error("unrecognized no-hash diagnostic");
+  for (size_t p = 0; p + 2 <= im->text.length; p += 2) {
+    int64_t target;
+    int condition;
+    if (!thumb_branch(code, p, im->text.length, &target, &condition) ||
+        target != (int64_t)start || condition == -1)
+      continue;
+    if (condition != 16 &&
+        (condition != 0 || p < 2 || (le16(code + p - 2) & 0xf8ff) != 0x2800))
+      continue;
+    site = p;
+    width = condition >= 16 ? 2 : thumb_size(code, p);
+    ++found;
+  }
+  if (found > 1)
+    return error("ambiguous no-hash check");
+  if (!found) {
+    puts("ARMv7 no-hash check not found (already patched)");
+    return 0;
+  }
+  printf("ARMv7 no-hash check\n  file 0x%zx: %0*" PRIx32 " -> nop\n",
+         im->text.offset + site, (int)width * 2,
+         width == 4 ? le32(code + site) : le16(code + site));
+  put16(b + im->text.offset + site, 0xbf00);
+  if (width == 4)
+    put16(b + im->text.offset + site + 2, 0xbf00);
+  return 0;
+}
 static int armv7(unsigned char *b, const struct image *im) {
   uint64_t failed = 0, passed = 0;
   if (literal(b, &im->strings, "Image failed signature verification",
@@ -1541,6 +1586,8 @@ int main(int argc, char **argv) {
              : im.subtype == 12 ? watch(b, &im)
              : im.subtype == 6  ? armv6(b, &im)
                                 : armv7(b, &im);
+  if (!result && im.cpu == 12 && im.subtype != 6 && im.subtype != 12)
+    result = thumb_no_hash(b, &im);
   if (!result && !dry)
     result = write_atomic(argv[2], b, n, st.st_mode);
   if (!result)
