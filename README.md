@@ -1,5 +1,5 @@
 # asr64_patcher
-Patch ASR image-signature checks on iOS 1.0/1.1.4 and 5-26, tvOS 4-26, and watchOS 1-8 binaries.
+Patch ASR image-signature checks on iOS 1-26, tvOS 4-26, and watchOS 1-8 binaries.
 
 ## Build
 `make`
