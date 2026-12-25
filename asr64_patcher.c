@@ -997,6 +997,56 @@ static int thumb_literal_diagnostic(const unsigned char *code, uint64_t vm,
                                           thumb_call_target(code, vm, call)};
   return 1;
 }
+/* Verbose-flag reload (ldr; [add pc]; ldr; ldr; [cmp]; b cleanup) at p.
+ * Either it follows the loop's branch to the failed log and falls into the
+ * passed log, or (3.0-3.2) it ends in a branch to the passed log. */
+static int thumb_reload(const unsigned char *code, uint64_t vm,
+                        const struct function *f, const unsigned char *boundary,
+                        const struct thumb_diagnostic *passed,
+                        const struct thumb_diagnostic *failed, int64_t cleanup,
+                        size_t p, int jumped) {
+  if (!thumb_boundary(boundary, f, p) || (le16(code + p) & 0xf800) != 0x4800)
+    return 0;
+  unsigned reg = (le16(code + p) >> 8) & 7;
+  uint64_t pool = ((vm + p + 4) & ~UINT64_C(3)) + (le16(code + p) & 255) * 4;
+  if (pool < vm + f->begin || pool > vm + f->end || vm + f->end - pool < 4)
+    return 0;
+  size_t previous;
+  int64_t destination;
+  int condition;
+  if (!jumped &&
+      (!thumb_previous(code, boundary, f, p, &previous) ||
+       !thumb_boundary(boundary, f, previous) ||
+       !thumb_branch(code, previous, f->end, &destination, &condition) ||
+       condition != -1 || destination != (int64_t)failed->site))
+    return 0;
+  size_t q = p + 2;
+  int pic = le16(code + q) == (0x4478 | reg);
+  if (pic != (passed->call - passed->site - passed->width == 2))
+    return 0;
+  if (pic)
+    q += 2;
+  if (q >= passed->site || passed->site - q < 6 ||
+      le16(code + q) != (0x6800 | (reg << 3) | reg) ||
+      le16(code + q + 2) != (0x6800 | (reg << 3) | reg))
+    return 0;
+  q += 4;
+  int compare = le16(code + q) == (0x2800 | (reg << 8));
+  if (compare)
+    q += 2;
+  if (q >= passed->site || !thumb_boundary(boundary, f, q) ||
+      !thumb_branch(code, q, f->end, &destination, &condition) ||
+      destination != cleanup ||
+      (compare ? condition != 0
+               : (condition != 16 || (le16(code + q) & 7) != reg)))
+    return 0;
+  size_t next = q + thumb_size(code, q);
+  if (!jumped)
+    return next == passed->site;
+  return next < passed->site && thumb_boundary(boundary, f, next) &&
+         thumb_branch(code, next, f->end, &destination, &condition) &&
+         condition == -1 && destination == (int64_t)passed->site;
+}
 static int thumb_literal_success(const unsigned char *code, uint64_t vm,
                                  const struct function *f,
                                  const unsigned char *boundary,
@@ -1012,46 +1062,20 @@ static int thumb_literal_success(const unsigned char *code, uint64_t vm,
       cleanup >= (int64_t)f->end ||
       !thumb_boundary(boundary, f, (size_t)cleanup))
     return 0;
-  size_t begin = passed->site - f->begin > 16 ? passed->site - 16 : f->begin;
-  size_t count = 0;
-  for (size_t p = begin; p < passed->site; p += 2) {
-    if (!thumb_boundary(boundary, f, p) || (le16(code + p) & 0xf800) != 0x4800)
-      continue;
-    unsigned reg = (le16(code + p) >> 8) & 7;
-    uint64_t pool = ((vm + p + 4) & ~UINT64_C(3)) + (le16(code + p) & 255) * 4;
-    if (pool < vm + f->begin || pool > vm + f->end || vm + f->end - pool < 4)
-      continue;
-    size_t previous;
-    int64_t destination;
-    if (!thumb_previous(code, boundary, f, p, &previous) ||
-        !thumb_boundary(boundary, f, previous) ||
-        !thumb_branch(code, previous, f->end, &destination, &condition) ||
-        condition != -1 || destination != (int64_t)failed->site)
-      continue;
-    size_t q = p + 2;
-    int pic = le16(code + q) == (0x4478 | reg);
-    if (pic != (passed->call - passed->site - passed->width == 2))
-      continue;
-    if (pic)
-      q += 2;
-    if (q >= passed->site || passed->site - q < 6 ||
-        le16(code + q) != (0x6800 | (reg << 3) | reg) ||
-        le16(code + q + 2) != (0x6800 | (reg << 3) | reg))
-      continue;
-    q += 4;
-    int compare = le16(code + q) == (0x2800 | (reg << 8));
-    if (compare)
-      q += 2;
-    if (q >= passed->site || !thumb_boundary(boundary, f, q) ||
-        !thumb_branch(code, q, f->end, &destination, &condition) ||
-        destination != cleanup || q + thumb_size(code, q) != passed->site ||
-        (compare ? condition != 0
-                 : (condition != 16 || (le16(code + q) & 7) != reg)))
-      continue;
-    *target = p;
-    ++count;
+  for (int jumped = 0; jumped < 2; ++jumped) {
+    size_t begin = jumped || passed->site - f->begin <= 16 ? f->begin
+                                                           : passed->site - 16;
+    size_t count = 0;
+    for (size_t p = begin; p < passed->site; p += 2)
+      if (thumb_reload(code, vm, f, boundary, passed, failed, cleanup, p,
+                       jumped)) {
+        *target = p;
+        ++count;
+      }
+    if (count)
+      return count == 1;
   }
-  return count == 1;
+  return 0;
 }
 static int thumb_load(const unsigned char *code, size_t p, unsigned *rd,
                       unsigned *rn, unsigned *immediate) {
